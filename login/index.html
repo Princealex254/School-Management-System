@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -450,6 +450,7 @@ import {
   browserLocalPersistence,
   browserSessionPersistence,
   onAuthStateChanged,
+  signOut,
   sendPasswordResetEmail,
   fetchSignInMethodsForEmail
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
@@ -489,16 +490,52 @@ async function redirectUser(user) {
   // every signed-in user to read their own record — no list/query needed,
   // so school admins can never be blocked here.
   let role = null;
+  let profile = null;
   try {
     const docSnap = await db.collection("users").doc(user.uid).get();
     if (docSnap.exists) {
-      role = docSnap.data().platform_role || null;
+      profile = docSnap.data();
+      role = profile.platform_role || null;
     }
   } catch (err) {
     console.error("ShuleSmart: role lookup failed", err);
   }
 
   if (role === "school_admin") {
+    if (!profile || profile.status !== "active") {
+      await signOut(auth).catch(() => {});
+      showMessage("This school account is inactive. Please contact your platform administrator.", "error");
+      hasRedirected = false;
+      setLoading(false);
+      return;
+    }
+
+    if (profile.school_id) {
+      try {
+        const schoolSnap = await db.collection("schools").doc(profile.school_id).get();
+        if (!schoolSnap.exists || schoolSnap.data().status !== "active") {
+          await signOut(auth).catch(() => {});
+          showMessage("This school is currently inactive or unavailable. Please contact your platform administrator.", "error");
+          hasRedirected = false;
+          setLoading(false);
+          return;
+        }
+      } catch (err) {
+        console.error("ShuleSmart: school lookup failed", err);
+        await signOut(auth).catch(() => {});
+        showMessage("Unable to verify your school. Please try again later.", "error");
+        hasRedirected = false;
+        setLoading(false);
+        return;
+      }
+    } else {
+      await signOut(auth).catch(() => {});
+      showMessage("No school is assigned to this account. Please contact your platform administrator.", "error");
+      hasRedirected = false;
+      setLoading(false);
+      return;
+    }
+
     window.location.href = "/dashboard/";
     return;
   }
