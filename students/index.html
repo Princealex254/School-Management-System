@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -564,6 +564,7 @@ function parseCsv(text) {
 
   parsedStudents = [];
   const errors = [];
+  const admissionNumbersInFile = new Set();
 
   for (let i = 1; i < lines.length; i++) {
     const values = parseCsvLine(lines[i]);
@@ -582,7 +583,14 @@ function parseCsv(text) {
       continue;
     }
 
-    parsedStudents.push({ ...row, _rowNum: i + 1 });
+    const admissionKey = String(row.admission_number || "").trim().toLowerCase();
+    const duplicateInFile = !!admissionKey && admissionNumbersInFile.has(admissionKey);
+    if (admissionKey) admissionNumbersInFile.add(admissionKey);
+    if (duplicateInFile) {
+      errors.push(`Row ${i + 1}: Duplicate admission number "${row.admission_number}"`);
+    }
+
+    parsedStudents.push({ ...row, _rowNum: i + 1, _duplicateAdmission: duplicateInFile });
   }
 
   displayPreview(parsedStudents, errors);
@@ -625,7 +633,7 @@ function displayPreview(students, errors) {
   }
 
   previewBody.innerHTML = students.slice(0, 50).map((s) => {
-    const hasError = !s.first_name || !s.last_name;
+    const hasError = !s.first_name || !s.last_name || s._duplicateAdmission;
     return `<tr style="${hasError ? "background:rgba(239,68,68,0.05);" : ""}">
       <td style="padding:8px;">${s._rowNum}</td>
       <td style="padding:8px;">${escapeHtml(s.first_name)}</td>
@@ -676,6 +684,11 @@ async function uploadCsvStudents() {
     const s = parsedStudents[i];
     progressBar.style.width = `${((i + 1) / parsedStudents.length) * 100}%`;
     progressText.textContent = `${i + 1} / ${parsedStudents.length}`;
+
+    if (s._duplicateAdmission) {
+      errors.push(`Row ${s._rowNum}: Duplicate admission number "${s.admission_number}"`);
+      continue;
+    }
 
     try {
       const payload = {
