@@ -80,6 +80,34 @@ function formatAdmissionNumber(cfg, seq) {
   return `${cfg.admission_number_prefix}-${String(seq).padStart(cfg.admission_number_padding, "0")}`;
 }
 
+function normalizeAdmissionNumber(value) {
+  return String(value || "").trim().toLowerCase();
+}
+
+function admissionReservationId(schoolId, admissionNumber) {
+  return `${schoolId}__${encodeURIComponent(normalizeAdmissionNumber(admissionNumber))}`;
+}
+
+async function requireActiveStudent(schoolId, studentId) {
+  const doc = await col("students").doc(studentId).get();
+  if (!doc.exists || doc.data().school_id !== schoolId) throw new Error("Student not found.");
+  if (doc.data().status !== "active") throw new Error("Actions cannot be performed on an inactive student.");
+  return snapDoc(doc);
+}
+
+async function findDuplicateAdmission(schoolId, admissionNumber, excludeId = "") {
+  const normalized = normalizeAdmissionNumber(admissionNumber);
+  if (!normalized) return null;
+  const snap = await col("students").where("school_id", "==", schoolId).limit(1000).get();
+  let duplicate = null;
+  snap.forEach((doc) => {
+    if (doc.id === excludeId) return;
+    const data = doc.data();
+    if (normalizeAdmissionNumber(data.admission_number) === normalized) duplicate = { id: doc.id, ...data };
+  });
+  return duplicate;
+}
+
 /** Preview the next admission number without consuming the sequence. */
 export async function nextAdmissionPreview(session) {
   requireSchoolAdmin(session);
@@ -222,6 +250,11 @@ export async function resolveSession() {
   if (user.school_id) {
     const sd = await col("schools").doc(user.school_id).get();
     if (sd.exists) school = { id: sd.id, ...sd.data() };
+  }
+
+  if (user.platform_role === "school_admin") {
+    if (!school) throw new Error("SCHOOL_NOT_FOUND");
+    if (school.status !== "active") throw new Error("SCHOOL_INACTIVE");
   }
 
   return {
@@ -564,7 +597,16 @@ export async function createRecord(session, route, body) {
 
   if (!d.readOnly) await col(d.coll).doc(id).set(record);
   await logActivity(session, `${route.toUpperCase().replace("-", "_")}_CREATED`, `${record.name || record.first_name || ""} created.`);
-  return { success: true, message: "Created successfully.", [d.key.replace(/s$/, "")]: record };
+  const labels = {
+    "academic-years": "Academic year",
+    terms: "Term",
+    classes: "Class",
+    subjects: "Subject",
+    teachers: "Teacher",
+    staff: "Staff member",
+    exams: "Exam"
+  };
+  return { success: true, message: `${labels[route] || "Record"} created successfully.`, [d.key.replace(/s$/, "")]: record };
 }
 /* ---- generic update (partial-friendly, worker semantics) ---- */
 export async function updateRecord(session, route, id, body) {
@@ -632,7 +674,16 @@ export async function updateRecord(session, route, id, body) {
   next.updated_at = nowIso();
   await col(d.coll).doc(id).update(next);
   await logActivity(session, `${route.toUpperCase().replace("-", "_")}_UPDATED`, `${next.name || next.first_name || ""} updated.`);
-  return { success: true, message: "Updated successfully." };
+  const labels = {
+    "academic-years": "Academic year",
+    terms: "Term",
+    classes: "Class",
+    subjects: "Subject",
+    teachers: "Teacher",
+    staff: "Staff member",
+    exams: "Exam"
+  };
+  return { success: true, message: `${labels[route] || "Record"} updated successfully.` };
 }
 
 export async function statusRecord(session, route, id, body) {
@@ -647,7 +698,16 @@ export async function statusRecord(session, route, id, body) {
     : (body.status === "inactive" ? "inactive" : "active");
   await col(d.coll).doc(id).update({ status: next });
   await logActivity(session, `${route.toUpperCase().replace("-", "_")}_STATUS_CHANGED`, `Record marked ${next}.`);
-  return { success: true, message: `Record is now ${next}.` };
+  const labels = {
+    "academic-years": "Academic year",
+    terms: "Term",
+    classes: "Class",
+    subjects: "Subject",
+    teachers: "Teacher",
+    staff: "Staff member",
+    exams: "Exam"
+  };
+  return { success: true, message: `${labels[route] || "Record"} is now ${next}.` };
 }
 /* ------------------------------------------------------------------ */
 /*  STUDENTS  (list / create / get / update / status / finance)        */
@@ -725,6 +785,9 @@ export async function createStudent(session, body) {
     }
   }
 
+  const duplicate = await findDuplicateAdmission(schoolId, admission_number);
+  if (duplicate) throw new Error("A student with this admission number already exists.");
+
   const id = generateId("stu_");
   const record = {
     id, school_id: schoolId,
@@ -738,9 +801,22 @@ export async function createStudent(session, body) {
     residential_address: body.residential_address || null,
     enrollment_date: body.enrollment_date || null,
     status: "active",
+    admission_number_key: normalizeAdmissionNumber(admission_number),
     created_at: nowIso(), updated_at: nowIso()
   };
-  await col("students").doc(id).set(record);
+  const reservationRef = col("student_admission_numbers").doc(admissionReservationId(schoolId, admission_number));
+  await db.runTransaction(async (tx) => {
+    const reservation = await tx.get(reservationRef);
+    if (reservation.exists) throw new Error("A student with this admission number already exists.");
+    tx.set(reservationRef, {
+      school_id: schoolId,
+      admission_number: admission_number,
+      admission_number_key: normalizeAdmissionNumber(admission_number),
+      student_id: id,
+      created_at: nowIso()
+    });
+    tx.set(col("students").doc(id), record);
+  });
   await logActivity(session, "STUDENT_CREATED", `Student ${first_name} ${last_name} (${admission_number}) enrolled.`);
   return { success: true, message: "Student created successfully.", student: record, fees_auto_posted: false };
 }
@@ -761,6 +837,9 @@ export async function updateStudent(session, id, body) {
     throw new Error("Student not found.");
   }
   const ex = doc.data();
+  if (ex.status !== "active" && body.status !== "active") {
+    throw new Error("Actions cannot be performed on an inactive student.");
+  }
   if (body.class_id && body.class_id !== ex.class_id) {
     const c = await col("classes").doc(body.class_id).get();
     if (!c.exists || c.data().school_id !== session.school.id) {
@@ -782,7 +861,35 @@ export async function updateStudent(session, id, body) {
     status: body.status ?? ex.status,
     updated_at: nowIso()
   };
-  await col("students").doc(id).update(next);
+  if (!String(next.admission_number || "").trim()) throw new Error("Admission number is required.");
+  const duplicate = await findDuplicateAdmission(session.school.id, next.admission_number, id);
+  if (duplicate) throw new Error("A student with this admission number already exists.");
+
+  const oldKey = normalizeAdmissionNumber(ex.admission_number);
+  const newKey = normalizeAdmissionNumber(next.admission_number);
+  const oldReservationRef = col("student_admission_numbers").doc(admissionReservationId(session.school.id, ex.admission_number));
+  const newReservationRef = oldKey === newKey
+    ? oldReservationRef
+    : col("student_admission_numbers").doc(admissionReservationId(session.school.id, next.admission_number));
+
+  await db.runTransaction(async (tx) => {
+    const newReservation = await tx.get(newReservationRef);
+    if (newReservation.exists && newReservation.data().student_id !== id) {
+      throw new Error("A student with this admission number already exists.");
+    }
+    if (oldKey !== newKey) {
+      const oldReservation = await tx.get(oldReservationRef);
+      if (oldReservation.exists && oldReservation.data().student_id === id) tx.delete(oldReservationRef);
+    }
+    tx.set(newReservationRef, {
+      school_id: session.school.id,
+      admission_number: next.admission_number,
+      admission_number_key: newKey,
+      student_id: id,
+      updated_at: nowIso()
+    });
+    tx.update(col("students").doc(id), { ...next, admission_number_key: newKey });
+  });
   await logActivity(session, "STUDENT_UPDATED", `${next.first_name} ${next.last_name} (${next.admission_number}) updated.`);
   return { success: true, message: "Student updated successfully.", student: { ...ex, ...next } };
 }
@@ -925,7 +1032,7 @@ export async function attendanceRoster(session, query) {
   let students = [];
   try {
     const snap = await col("students").where("school_id", "==", schoolId).limit(1000).get();
-    students = docsFrom(snap).filter((s) => s.status !== "deleted" && s.class_id === classId);
+    students = docsFrom(snap).filter((s) => s.status === "active" && s.class_id === classId);
   } catch (e) { students = []; }
   students.sort((a, b) =>
     `${a.first_name || ""} ${a.last_name || ""}`.trim().localeCompare(`${b.first_name || ""} ${b.last_name || ""}`.trim()));
@@ -981,6 +1088,7 @@ export async function saveAttendance(session, body) {
     const st = String(rec.status || "").trim().toLowerCase();
     if (!sid) continue;
     if (!ATT_STATUSES.includes(st)) throw new Error(`Invalid status "${rec.status}" for a student.`);
+    await requireActiveStudent(schoolId, sid);
     clean.push({ student_id: sid, status: st });
   }
   if (!clean.length) throw new Error("No attendance records to save.");
@@ -1052,7 +1160,7 @@ export async function marksRoster(session, query) {
   }
   const schoolId = session.school.id;
   const snap = await col("students").where("school_id", "==", schoolId).where("class_id", "==", classId).get();
-  const students = docsFrom(snap).filter((s) => s.status !== "deleted");
+  const students = docsFrom(snap).filter((s) => s.status === "active");
 
   const marks = new Map();
   const ms = await col("marks")
@@ -1091,6 +1199,7 @@ export async function saveMarks(session, body) {
   if (existing) existing.forEach((d) => batch.delete(d.ref));
   for (const e of entries) {
     if (e.student_id == null) continue;
+    await requireActiveStudent(schoolId, e.student_id);
     const score = e.score == null || e.score === "" ? null : Number(e.score);
     batch.set(col("marks").doc(generateId("mark_")), {
       id: generateId("mark_"),
