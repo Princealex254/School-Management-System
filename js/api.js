@@ -289,14 +289,47 @@ export async function apiRequest(endpoint, options = {}) {
     return await route(method, endpoint, body || {});
   } catch (error) {
     const code = String((error && error.code) || "");
-    /* Firestore permission/network failures read better as plain text. */
-        if (code.startsWith("permission-denied")) {
-      throw new Error("You do not have permission to perform this action." + (error && error.message ? " (" + error.message + ")" : ""));
+    const raw = String((error && error.message) || "").trim();
+
+    const friendly = {
+      "PERMISSION_DENIED": "You do not have permission to perform this action.",
+      "PLATFORM_USER_NOT_FOUND": "Your account could not be found. Please contact your administrator.",
+      "USER_INACTIVE": "Your account is inactive. Please contact your administrator.",
+      "SCHOOL_INACTIVE": "This school is currently inactive or unavailable.",
+      "SCHOOL_NOT_FOUND": "The selected school could not be found.",
+      "SCHOOL_NOT_ASSIGNED": "No school is assigned to your account.",
+      "SCHOOL_ADMIN_REQUIRED": "This action is available to school administrators only.",
+      "OWNER_ACCESS_REQUIRED": "This action is available to platform owners only.",
+      "ACTION_NOT_ALLOWED": "Your role does not allow this action.",
+      "SECTION_ACCESS_DENIED": "You do not have access to this section.",
+      "ROUTE_NOT_FOUND": "This action is not available yet.",
+      "STUDENT_INSERT_FAILED": "The student could not be saved. Please try again.",
+      "PAYMENT_INSERT_FAILED": "The payment could not be recorded. Please try again.",
+      "FINANCE_SETTINGS_UPDATED": "Finance settings were updated successfully.",
+      "ROUTE_NOT_FOUND": "The requested action could not be found."
+    };
+    if (friendly[raw]) throw new Error(friendly[raw]);
+
+    if (code.startsWith("permission-denied")) {
+      throw new Error("You do not have permission to perform this action.");
+    }
+    if (code.startsWith("unauthenticated")) {
+      throw new Error("Your sign-in session has expired. Please sign in again.");
     }
     if (code.startsWith("unavailable") || code.startsWith("failed-precondition")) {
-      throw new Error("Unable to reach the database. Check your connection and try again.");
+      throw new Error("The service is temporarily unavailable. Check your connection and try again.");
     }
-    throw new Error((error && error.message) || "Request failed.");
+    if (code.startsWith("resource-exhausted")) {
+      throw new Error("The service is busy right now. Please wait a moment and try again.");
+    }
+    if (code === "aborted") {
+      throw new Error("The action changed while it was being saved. Please review and try again.");
+    }
+
+    if (!raw || /^(FirebaseError|Error:|[A-Z][A-Z0-9_]+$)/.test(raw)) {
+      throw new Error("Something went wrong. Please try again.");
+    }
+    throw new Error(raw);
   }
 }
 
@@ -312,5 +345,5 @@ export const apiPut = (endpoint, body) =>
 export const apiPatch = (endpoint, body) =>
   apiRequest(endpoint, { method: "PATCH", body: JSON.stringify(body) });
 
-export const apiDelete = (endpoint) =>
-  apiRequest(endpoint, { method: "DELETE" });
+export const apiDelete = (endpoint, body) =>
+  apiRequest(endpoint, { method: "DELETE", body: body ? JSON.stringify(body) : undefined });
