@@ -560,6 +560,9 @@ export async function createPayment(session, body) {
   if (!stDoc.exists || stDoc.data().school_id !== schoolId) {
     throw new Error("Student not found.");
   }
+  if (stDoc.data().status !== "active") {
+    throw new Error("Actions cannot be performed on an inactive student.");
+  }
   const method = String(body.method || "Cash").trim();
   const reference = body.reference ? String(body.reference).trim() : null;
   const payDate = body.payment_date || todayIso();
@@ -825,6 +828,7 @@ export async function voidReceipt(session, receiptId) {
   const rDoc = await col("receipts").doc(receiptId).get();
   if (!rDoc.exists || rDoc.data().school_id !== session.school.id) throw new Error("Receipt not found.");
   const r = snapDoc(rDoc);
+  await mustGetStudent(session, r.student_id);
   if (String(r.status) === "VOIDED") throw new Error("Receipt is already voided.");
 
   let moneyReversed = false;
@@ -875,6 +879,7 @@ async function mustGetPayment(session, id) {
 async function mustGetStudent(session, id) {
   const d = await col("students").doc(id).get();
   if (!d.exists || d.data().school_id !== session.school.id) throw new Error("Student not found.");
+  if (d.data().status !== "active") throw new Error("Actions cannot be performed on an inactive student.");
   return snapDoc(d);
 }
 
@@ -882,6 +887,7 @@ async function mustGetStudent(session, id) {
 export async function reversePayment(session, paymentId, body) {
   const schoolId = session.school.id;
   const pay = await mustGetPayment(session, paymentId);
+  await mustGetStudent(session, pay.student_id);
   const reason = String(body.reason || "").trim();
   if (!reason) throw new Error("A reversal reason is required.");
   if (String(pay.status) === "REVERSED") throw new Error("Payment is already reversed.");
@@ -930,6 +936,7 @@ export async function reversePayment(session, paymentId, body) {
 export async function refundPayment(session, paymentId, body) {
   const schoolId = session.school.id;
   const pay = await mustGetPayment(session, paymentId);
+  await mustGetStudent(session, pay.student_id);
   const amount = Math.max(0, Number(body.amount) || 0);
   if (!(amount > 0)) throw new Error("A refund amount is required.");
   if (amount > Number(pay.amount)) throw new Error("Refund cannot exceed the original payment amount.");
@@ -961,6 +968,7 @@ export async function refundPayment(session, paymentId, body) {
 export async function allocatePayment(session, paymentId, body) {
   const schoolId = session.school.id;
   const pay = await mustGetPayment(session, paymentId);
+  await mustGetStudent(session, pay.student_id);
   const allocs = Array.isArray(body.allocations) ? body.allocations.filter((a) => Number(a.amount) > 0) : [];
   const total = allocs.reduce((s, a) => s + Number(a.amount), 0);
   if (Math.abs(total - Number(pay.amount)) > 0.01) throw new Error("Allocated total must equal the payment amount.");
@@ -1334,7 +1342,12 @@ export async function createFeeCategory(session, body) {
 
 export async function deleteFeeCategory(session, body) {
   if (!body.id) throw new Error("Category id is required.");
-  await col("fee_categories").doc(body.id).delete();
+  const ref = col("fee_categories").doc(body.id);
+  const doc = await ref.get();
+  if (!doc.exists || doc.data().school_id !== session.school.id) {
+    throw new Error("Fee category not found.");
+  }
+  await ref.delete();
   return { success: true, message: "Fee category deleted." };
 }
 /* ==================================================================== */
@@ -1488,6 +1501,7 @@ async function mustOwnInvoice(session, id) {
 /** Issue invoice (DRAFT -> ISSUED). */
 export async function issueInvoice(session, id) {
   const inv = await mustOwnInvoice(session, id);
+  await mustGetStudent(session, inv.student_id);
   await col("invoices").doc(id).update({ status: "ISSUED", updated_at: nowIso() });
   await logActivitySimple(session, "INVOICE_ISSUED", `Invoice ${inv.invoice_number} issued.`);
   return { success: true, message: "Invoice issued.", invoice: { ...inv, status: "ISSUED" } };
@@ -1495,6 +1509,7 @@ export async function issueInvoice(session, id) {
 /** Post invoice charges to the student ledger (idempotent). */
 export async function postInvoice(session, id) {
   const inv = await mustOwnInvoice(session, id);
+  await mustGetStudent(session, inv.student_id);
   if (inv.posted_at) throw new Error("Invoice has already been posted to the ledger.");
   if (!["ISSUED", "DRAFT"].includes(inv.status)) throw new Error("Only issued or draft invoices can be posted.");
   const items = inv.items || [];
@@ -1532,6 +1547,7 @@ export async function postInvoice(session, id) {
 /** Cancel invoice (only when nothing posted). */
 export async function cancelInvoice(session, id) {
   const inv = await mustOwnInvoice(session, id);
+  await mustGetStudent(session, inv.student_id);
   if (inv.posted_at) throw new Error("Posted invoices cannot be cancelled — reverse the ledger entries instead.");
   await col("invoices").doc(id).update({ status: "CANCELLED", updated_at: nowIso() });
   await logActivitySimple(session, "INVOICE_CANCELLED", `Invoice ${inv.invoice_number} cancelled.`);
