@@ -114,7 +114,8 @@ function isSessionValid(session) {
     u.platform_role === "school_admin" &&
     u.status === "active" &&
     u.school_id &&
-    s.id
+    s.id &&
+    s.status === "active"
   );
 }
 
@@ -152,8 +153,19 @@ function revalidateSessionInBackground() {
       writeSessionCache(session.user, session.school);
       document.dispatchEvent(new CustomEvent("session:refreshed"));
     } catch (e) {
-      /* Offline / transient failure — keep the cached session working.
-         Every real API call is still authorized server-side by token. */
+      /* School/account deactivation is explicit and must immediately end
+         the portal session. Transient failures keep the cached session
+         working, while every real API call remains server-authorized. */
+      if (e && ["SCHOOL_INACTIVE", "SCHOOL_NOT_FOUND", "USER_INACTIVE", "SCHOOL_ADMIN_REQUIRED"].includes(e.message)) {
+        showAccessDenied(
+          e.message === "SCHOOL_INACTIVE"
+            ? "This school is currently inactive."
+            : "Your account is no longer authorized to access this portal."
+        );
+        clearSessionCache();
+        try { await signOut(auth); } catch { /* ignore */ }
+        return;
+      }
       console.warn("ShuleSmart: session revalidation skipped", e && e.message);
     } finally {
       revalidating = false;
