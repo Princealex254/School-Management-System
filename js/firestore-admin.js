@@ -126,6 +126,15 @@ export async function updateSchool(session, id, body) {
   const d = await col("schools").doc(id).get();
   if (!d.exists || d.data().status === "deleted") throw new Error("School not found.");
   const ex = d.data();
+  if (body.school_code) {
+    const code = String(body.school_code).trim();
+    if (code && code !== ex.school_code) {
+      const duplicate = await col("schools").where("school_code", "==", code).limit(1).get();
+      let found = false;
+      duplicate.forEach((doc) => { if (doc.id !== id && doc.data().status !== "deleted") found = true; });
+      if (found) throw new Error("A school with this code already exists.");
+    }
+  }
   const next = {
     name: body.name ? String(body.name).trim() : ex.name,
     school_code: body.school_code ? String(body.school_code).trim() : ex.school_code,
@@ -968,6 +977,9 @@ export async function promotionBatchGenerate(session, id) {
 export async function promotionStudentOverride(session, batchId, studentId, body) {
   if (!session.isSchoolAdmin) throw new Error("SCHOOL_ADMIN_REQUIRED");
   const schoolId = session.school.id;
+  const studentDoc = await col("students").doc(studentId).get();
+  if (!studentDoc.exists || studentDoc.data().school_id !== schoolId) throw new Error("Student not found.");
+  if (studentDoc.data().status !== "active") throw new Error("Actions cannot be performed on an inactive student.");
   const bDoc = await col("promotion_batches").doc(batchId).get();
   if (!bDoc.exists || bDoc.data().school_id !== schoolId) throw new Error("Promotion batch not found.");
   if (bDoc.data().status !== "draft") throw new Error("Only draft batches can be modified.");
@@ -1020,6 +1032,13 @@ export async function promotionBatchComplete(session, batchId, body) {
   );
   if (missingDest.length) {
     throw new Error(`${missingDest.length} student(s) have no destination class. Open the batch and set every promoted student's destination class before completing.`);
+  }
+
+  for (const sp of promotions) {
+    const studentDoc = await col("students").doc(sp.student_id).get();
+    if (!studentDoc.exists || studentDoc.data().school_id !== schoolId || studentDoc.data().status !== "active") {
+      throw new Error("Actions cannot be performed on an inactive or missing student.");
+    }
   }
 
   const today = todayIso();
